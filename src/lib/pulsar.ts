@@ -21,7 +21,7 @@ export type RequestDetails = {
   headers?: Record<string, string>;
   /** Corpo enviado pelo cliente */
   body?: unknown;
-  /** Resposta do app — só em erros (4xx/5xx), para ver a mensagem devolvida */
+  /** Resultado: o que o app respondeu (corpo da resposta), em toda requisição capturada */
   response?: unknown;
 };
 
@@ -113,7 +113,10 @@ function scrub(value: unknown, depth = 0): unknown {
   if (value == null || typeof value === "number" || typeof value === "boolean") return value;
   if (typeof value === "string") return value.length > 500 ? `${value.slice(0, 500)}…` : value;
   if (depth >= 6) return "[…]";
-  if (Array.isArray(value)) return value.slice(0, 20).map((v) => scrub(v, depth + 1));
+  if (Array.isArray(value)) {
+    const items = value.slice(0, 20).map((v) => scrub(v, depth + 1));
+    return value.length > 20 ? [...items, `… (+${value.length - 20} itens)`] : items;
+  }
   if (typeof value === "object") {
     const out: Record<string, unknown> = {};
     for (const [k, v] of Object.entries(value as Record<string, unknown>).slice(0, 50))
@@ -226,7 +229,7 @@ function safe<T>(fn: () => T): T | undefined {
 }
 
 /**
- * Intercepta res.json/res.send para guardar a resposta (usada só em erros).
+ * Intercepta res.json/res.send para guardar o resultado (corpo da resposta).
  * Não altera o que é enviado ao cliente.
  */
 function captureResponse(res: unknown) {
@@ -262,10 +265,34 @@ type NodeRes = { statusCode: number; headersSent?: boolean };
  *
  * `getUserId` opcional: ex. (req) => req.user?.userId  (se o seu authenticate()
  * coloca o usuário em req.user, como no Prisma RPG).
+ *
+ * `getError` opcional: erro que o handler TRATOU (capturou e respondeu 5xx),
+ * para o Pulsar registrar o motivo real em vez de só o status.
+ *
+ * `redactBody` opcional: mascara o corpo ANTES de sair do app, para segredos
+ * que o mascaramento por nome de campo não pega (ex: { key: "SMTP_PASS", value: "..." }).
+ *
+ * Resultado (`details.response`), quando a requisição é capturada (erros no
+ * modo padrão, todas com PULSAR_CAPTURE=all):
+ *  - erros (status ≥ 400): o corpo da resposta inteiro (a mensagem devolvida);
+ *  - sucessos: o corpo da resposta inteiro, A MENOS QUE o app defina `getSummary`.
+ *
+ * `getSummary` opcional: resumo do resultado (ex: { delivered: true }). Quando
+ * definido, SUBSTITUI a resposta inteira nos sucessos — mesmo que devolva
+ * undefined numa rota (aí não vai resultado nenhum). Use em apps cujas respostas
+ * têm dados sensíveis (ex: o Sinal devolve a chave de API recém-criada).
+ * Também é enviado nos sucessos não capturados (modo "errors"), como resultado
+ * leve. Respeita PULSAR_CAPTURE=off.
  */
 export function withPulsar<Req extends NodeReq, Res extends NodeRes>(
   handler: (req: Req, res: Res) => unknown | Promise<unknown>,
-  options: { getUserId?: (req: Req) => string | undefined; route?: string } = {}
+  options: {
+    getUserId?: (req: Req) => string | undefined;
+    getError?: (req: Req, res: Res) => unknown;
+    redactBody?: (body: unknown, req: Req) => unknown;
+    getSummary?: (req: Req, res: Res) => unknown;
+    route?: string;
+  } = {}
 ) {
   return async (req: Req, res: Res) => {
     const started = performance.now();
@@ -277,8 +304,16 @@ export function withPulsar<Req extends NodeReq, Res extends NodeRes>(
       error = err;
       throw err;
     } finally {
+      error ??= safe(() => options.getError?.(req, res));
       // Exceção sem resposta enviada = o Next responde 500
       const statusCode = error && !res.headersSent ? 500 : res.statusCode;
+      const summary = captureMode() === "off" ? undefined : safe(() => options.getSummary?.(req, res));
+      // Resultado: em erros, a resposta inteira. Em sucessos, se o app definiu
+      // getSummary, a resposta inteira NUNCA sai (só o resumo, que pode ser
+      // vazio — ex: rota do Sinal que devolve uma chave de API recém-criada);
+      // sem getSummary, vai a resposta inteira
+      const responseBody =
+        statusCode >= 400 ? (response.body !== undefined ? response.body : summary) : options.getSummary ? summary : response.body;
       track({
         method: req.method ?? "GET",
         path: req.url ?? "/",
@@ -294,11 +329,14 @@ export function withPulsar<Req extends NodeReq, Res extends NodeRes>(
               buildDetails({
                 url: req.url,
                 headers: req.headers,
-                body: req.body,
-                response: statusCode >= 400 ? response.body : undefined,
+                // Se a máscara falhar, o corpo não vai (nunca o corpo cru)
+                body: options.redactBody ? safe(() => options.redactBody!(req.body, req)) : req.body,
+                response: responseBody,
               })
             )
-          : undefined,
+          : summary !== undefined
+            ? safe(() => buildDetails({ response: summary }))
+            : undefined,
       });
     }
   };
@@ -312,6 +350,8 @@ export function withPulsar<Req extends NodeReq, Res extends NodeRes>(
 async function readBody(source: { text: () => Promise<string>; headers: Headers } | null): Promise<unknown> {
   if (!source) return undefined;
   const type = source.headers.get("content-type") ?? "";
+  // Streaming (SSE) nunca termina: ler o clone acumularia dados na memória
+  if (type.includes("event-stream")) return undefined;
   if (type && !/json|text|form-urlencoded/.test(type)) return undefined; // binário/multipart: não guarda
   const text = await Promise.race([source.text().catch(() => null), new Promise<null>((r) => setTimeout(() => r(null), 300))]);
   return parseBody(text);
@@ -347,14 +387,17 @@ export function withPulsarRoute<Ctx>(
       const statusCode = error || !res ? 500 : res.status;
       const durationMs = Math.round(performance.now() - started);
       const capture = shouldCapture(statusCode, error);
-      // A leitura do corpo acontece depois da resposta pronta, em segundo plano
+      // Clona o resultado AGORA, de forma síncrona: depois deste ponto o Next
+      // começa a ler a resposta e o clone falharia ("body already used")
+      const resCopy = capture && res ? safe(() => res!.clone()) ?? null : null;
+      // A leitura dos corpos acontece depois da resposta pronta, em segundo plano
       const send = async () => {
         const details = capture
           ? buildDetails({
               url: req.url,
               headers,
               body: await readBody(reqCopy),
-              response: statusCode >= 400 && res ? await readBody(safe(() => res!.clone()) ?? null) : undefined,
+              response: await readBody(resCopy),
             })
           : undefined;
         track({ ...base, statusCode, durationMs, error: error ? errorMessage(error) : undefined, details });
@@ -396,7 +439,7 @@ export function pulsarMiddleware(options: { getUserId?: (req: ExpressReq) => str
                 url: req.originalUrl ?? req.url,
                 headers: req.headers,
                 body: req.body,
-                response: res.statusCode >= 400 ? response.body : undefined,
+                response: response.body,
               })
             )
           : undefined,
