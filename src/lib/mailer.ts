@@ -1,47 +1,54 @@
-import nodemailer, { Transporter } from "nodemailer";
-
 /**
- * Envio de e-mail via SMTP (funciona com Gmail + senha de app, Brevo, Outlook etc.).
+ * Envio de e-mail pelo Sinal (serviço de e-mail do ecossistema, projeto mail-api).
+ * O SMTP, o remetente e os templates ficam no Sinal; aqui só chamamos a API dele.
  *
  * Variáveis de ambiente:
- *   SMTP_HOST, SMTP_PORT, SMTP_USER, SMTP_PASS  — credenciais do provedor
- *   MAIL_FROM  — remetente, ex: "Prisma RPG <seuemail@gmail.com>" (padrão: SMTP_USER)
+ *   SINAL_API_URL  — endereço do Sinal, ex: https://sinal.vercel.app (local: http://localhost:4000)
+ *   SINAL_API_KEY  — chave gerada para o RPG no painel do Sinal (aba "Chaves de API")
  *
- * Sem SMTP configurado em desenvolvimento, o e-mail é apenas impresso no console.
+ * Sem o Sinal configurado em desenvolvimento, o e-mail é apenas impresso no console.
+ * As funções lançam erro quando o envio falha, então os try/catch de
+ * forgot-password e reset-password continuam valendo.
  */
 
-let transporter: Transporter | null = null;
+const BRAND = { appName: "Prisma RPG", color: "#5a6bcf" };
 
-function isConfigured() {
-  return !!(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS);
-}
-
-function getTransporter(): Transporter {
-  if (transporter) return transporter;
-  const port = Number(process.env.SMTP_PORT || 465);
-  transporter = nodemailer.createTransport({
-    host: process.env.SMTP_HOST,
-    port,
-    secure: port === 465, // 465 = TLS direto; 587 = STARTTLS
-    auth: { user: process.env.SMTP_USER, pass: process.env.SMTP_PASS },
-  });
-  return transporter;
-}
-
-type Mail = { to: string; subject: string; text: string; html: string };
-
-export async function sendMail(mail: Mail) {
-  if (!isConfigured()) {
-    if (process.env.NODE_ENV === "production") {
-      throw new Error("SMTP não configurado (SMTP_HOST/SMTP_USER/SMTP_PASS).");
-    }
-    console.info(`[mailer] SMTP não configurado — e-mail para ${mail.to}:\n${mail.text}`);
-    return;
+export class MailApiError extends Error {
+  constructor(
+    message: string,
+    public status: number,
+    public details?: unknown,
+  ) {
+    super(message);
+    this.name = "MailApiError";
   }
-  await getTransporter().sendMail({
-    from: process.env.MAIL_FROM || process.env.SMTP_USER,
-    ...mail,
+}
+
+async function call(path: string, body: Record<string, unknown>) {
+  const base = process.env.SINAL_API_URL;
+  const key = process.env.SINAL_API_KEY;
+  if (!base || !key) {
+    if (process.env.NODE_ENV === "production") {
+      throw new MailApiError("Sinal não configurado (SINAL_API_URL/SINAL_API_KEY).", 0);
+    }
+    console.info(`[mailer] Sinal não configurado — e-mail ${path} para ${body.to}:\n${JSON.stringify(body, null, 2)}`);
+    return { ok: true as const, delivered: false };
+  }
+
+  const res = await fetch(`${base.replace(/\/+$/, "")}${path}`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Authorization: `Bearer ${key}` },
+    body: JSON.stringify(body),
+    signal: AbortSignal.timeout(15_000),
   });
+  const data = (await res.json().catch(() => ({}))) as { error?: string };
+  if (!res.ok) throw new MailApiError(data.error || `Sinal respondeu ${res.status}`, res.status, data);
+  return data as { ok: true; delivered: boolean; messageId?: string };
+}
+
+/** E-mail livre (sem template). O nome do remetente é o do RPG por padrão. */
+export function sendMail(mail: { to: string; subject: string; text: string; html?: string; replyTo?: string }) {
+  return call("/v1/send", { fromName: BRAND.appName, ...mail });
 }
 
 /** URL pública do app, usada nos links dos e-mails. Nunca derivada do header Host. */
@@ -54,63 +61,11 @@ export function getAppUrl() {
   return "http://localhost:3000";
 }
 
-function escapeHtml(s: string) {
-  return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]!);
-}
-
 /** Aviso de segurança enviado depois que a senha foi trocada. */
 export async function sendPasswordChangedEmail(to: string, username: string, forgotLink: string) {
-  const name = escapeHtml(username);
-  const when = new Date().toLocaleString("pt-BR", { timeZone: "America/Sao_Paulo" });
-  await sendMail({
-    to,
-    subject: "Prisma RPG — sua senha foi alterada",
-    text:
-      `Olá, ${username}!\n\n` +
-      `A senha da sua conta no Prisma RPG foi alterada em ${when} (horário de Brasília), ` +
-      `e todos os aparelhos conectados foram desconectados.\n\n` +
-      `Se foi você, está tudo certo. Se NÃO foi você, recupere sua conta agora:\n${forgotLink}`,
-    html: `
-      <div style="font-family:Arial,sans-serif;max-width:480px;margin:0 auto;padding:24px;color:#222">
-        <h2 style="color:#5a6bcf;margin:0 0 16px">Prisma RPG</h2>
-        <p>Olá, <strong>${name}</strong>!</p>
-        <p>A senha da sua conta foi alterada em <strong>${when}</strong> (horário de Brasília),
-           e todos os aparelhos conectados foram desconectados.</p>
-        <p>Se foi você, está tudo certo — não precisa fazer nada.</p>
-        <p><strong>Se não foi você</strong>, recupere sua conta agora:</p>
-        <p style="margin:24px 0">
-          <a href="${forgotLink}" style="background:#c0392b;color:#fff;padding:12px 20px;border-radius:6px;text-decoration:none;font-weight:bold">
-            Não fui eu — recuperar conta
-          </a>
-        </p>
-      </div>`,
-  });
+  await call("/v1/templates/password-changed", { to, username, forgotLink, brand: BRAND });
 }
 
 export async function sendPasswordResetEmail(to: string, username: string, link: string, minutes: number) {
-  const name = escapeHtml(username);
-  await sendMail({
-    to,
-    subject: "Prisma RPG — redefinir sua senha",
-    text:
-      `Olá, ${username}!\n\n` +
-      `Recebemos um pedido para redefinir a senha da sua conta no Prisma RPG.\n` +
-      `Abra o link abaixo para escolher uma nova senha (válido por ${minutes} minutos):\n\n` +
-      `${link}\n\n` +
-      `Se não foi você, ignore este e-mail — sua senha continua a mesma.`,
-    html: `
-      <div style="font-family:Arial,sans-serif;max-width:480px;margin:0 auto;padding:24px;color:#222">
-        <h2 style="color:#5a6bcf;margin:0 0 16px">Prisma RPG</h2>
-        <p>Olá, <strong>${name}</strong>!</p>
-        <p>Recebemos um pedido para redefinir a senha da sua conta.</p>
-        <p style="margin:24px 0">
-          <a href="${link}" style="background:#5a6bcf;color:#fff;padding:12px 20px;border-radius:6px;text-decoration:none;font-weight:bold">
-            Redefinir senha
-          </a>
-        </p>
-        <p style="font-size:13px;color:#666">O link vale por ${minutes} minutos e só pode ser usado uma vez.</p>
-        <p style="font-size:13px;color:#666">Se não foi você, ignore este e-mail — sua senha continua a mesma.</p>
-        <p style="font-size:12px;color:#999;word-break:break-all">Se o botão não funcionar, copie e cole: ${link}</p>
-      </div>`,
-  });
+  await call("/v1/templates/password-reset", { to, username, link, minutes, brand: BRAND });
 }
